@@ -67,6 +67,17 @@
   .loghead button { cursor: pointer; background: none; border: 0; color: var(--muted); font-size: 20px; line-height: 1; padding: 2px 6px; }
   .loghead button:hover { color: var(--text); }
   .logtext { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; line-height: 1.5; color: #cfd3ee; white-space: pre-wrap; word-break: break-word; }
+  .chatlog { display: flex; flex-direction: column; gap: 10px; max-height: 440px; overflow: auto; margin-bottom: 12px; }
+  .msg { padding: 10px 14px; border-radius: 12px; font-size: 14px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: rgba(109, 93, 240, .25); border: 1px solid rgba(139, 124, 246, .4); max-width: 82%; }
+  .msg.bot { align-self: flex-start; background: rgba(20, 23, 43, .7); border: 1px solid var(--border); max-width: 96%; }
+  .msg .think { color: var(--muted); font-size: 12px; line-height: 1.5; white-space: pre-wrap; border-left: 2px solid var(--border); padding-left: 8px; margin-bottom: 8px; max-height: 180px; overflow: auto; }
+  .msg .think-head { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px; }
+  .chatbar { display: flex; gap: 10px; align-items: stretch; }
+  .chatbar textarea { flex: 1; resize: vertical; min-height: 42px; max-height: 200px; background: rgba(13, 15, 29, .7); color: var(--text); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; font: inherit; font-size: 14px; }
+  .chatbar textarea:focus { outline: none; border-color: var(--accent); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.primary { background: linear-gradient(135deg, #6d5df0, #4a3ad0); border-color: transparent; }
   @media (max-width: 560px) { .big { font-size: 24px; } }
 </style>
 </head>
@@ -145,6 +156,20 @@
   <div class="kv" id="detail"><div class="empty">No requests yet — send a chat completion to see stats.</div></div>
 </div>
 
+<div class="card full" style="margin-bottom:14px">
+  <div class="chart-head">
+    <div class="lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Chat</div>
+    <button class="btn" id="chat-clear" type="button">Clear</button>
+  </div>
+  <div class="chatlog" id="chatlog"><div class="empty" id="chat-empty">Type a message to talk to the model.</div></div>
+  <div class="chatbar">
+    <textarea id="chat-input" rows="2" placeholder="Message… (Ctrl+Enter to send)"></textarea>
+    <button class="btn primary" id="chat-send" type="button">Send</button>
+    <button class="btn" id="chat-stop" type="button" disabled>Stop</button>
+  </div>
+  <div class="note" id="chat-note"></div>
+</div>
+
 <div class="foot">
   <span id="foot-status">—</span>
   <span>poll: <span id="poll">2s</span> · shifter-890m</span>
@@ -185,6 +210,135 @@ async function refreshLog() {
 }
 $("log-toggle").addEventListener("click", () => setLogOpen(!logOpen));
 $("log-close").addEventListener("click", () => setLogOpen(false));
+
+let chatMessages = [];
+let chatAbort = null;
+let chatModel = "inkling-2-mini";
+
+function addBubble(role, text) {
+  const empty = $("chat-empty");
+  if (empty) empty.remove();
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  if (text != null) div.textContent = text;
+  $("chatlog").appendChild(div);
+  $("chatlog").scrollTop = $("chatlog").scrollHeight;
+  return div;
+}
+
+async function sendChat() {
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text || chatAbort) return;
+  input.value = "";
+  chatMessages.push({ role: "user", content: text });
+  addBubble("user", text);
+
+  const bubble = addBubble("bot", "");
+  const think = document.createElement("div");
+  think.className = "think";
+  think.style.display = "none";
+  think.innerHTML = `<div class="think-head">thinking</div><div class="think-body"></div>`;
+  const thinkBody = think.querySelector(".think-body");
+  const answer = document.createElement("div");
+  answer.textContent = "…";
+  bubble.appendChild(think);
+  bubble.appendChild(answer);
+
+  const ctrl = new AbortController();
+  chatAbort = ctrl;
+  $("chat-send").disabled = true;
+  $("chat-stop").disabled = false;
+  $("chat-note").textContent = "generating…";
+  let reasoning = "", content = "", usage = null, error = null;
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+      body: JSON.stringify({
+        model: chatModel,
+        messages: chatMessages,
+        stream: true,
+        max_tokens: 8192,
+        stream_options: { include_prefill: false },
+      }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error("HTTP " + res.status + ": " + body.slice(0, 300));
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const handleLine = line => {
+      if (!line.startsWith("data: ")) return;
+      const data = line.slice(6).trim();
+      if (!data || data === "[DONE]") return;
+      let obj;
+      try { obj = JSON.parse(data); } catch (e) { return; }
+      if (obj.error) { error = obj.error.message || JSON.stringify(obj.error); return; }
+      if (obj.usage) usage = obj.usage;
+      const ch = obj.choices && obj.choices[0];
+      const delta = ch && ch.delta;
+      if (!delta) return;
+      if (delta.reasoning_content) {
+        reasoning += delta.reasoning_content;
+        think.style.display = "";
+        thinkBody.textContent = reasoning;
+      }
+      if (delta.content) {
+        content += delta.content;
+        answer.textContent = content;
+      }
+      $("chatlog").scrollTop = $("chatlog").scrollHeight;
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        handleLine(buf.slice(0, idx).replace(/\r$/, ""));
+        buf = buf.slice(idx + 1);
+      }
+    }
+    if (buf.trim()) handleLine(buf.trim());
+  } catch (e) {
+    if (e.name === "AbortError") error = "stopped";
+    else error = e.message || String(e);
+  } finally {
+    chatAbort = null;
+    $("chat-send").disabled = false;
+    $("chat-stop").disabled = true;
+    if (content || reasoning) {
+      chatMessages.push({ role: "assistant", content: content });
+      answer.textContent = content || "(no answer, only reasoning — see above)";
+    } else {
+      bubble.remove();
+    }
+    if (error) {
+      $("chat-note").textContent = error === "stopped" ? "stopped by user" : "error: " + error;
+      if (!content && error !== "stopped") addBubble("bot", "Error: " + error);
+    } else if (usage) {
+      $("chat-note").textContent = `output: ${usage.completion_tokens} tokens (reasoning: ${(usage.completion_tokens_details || {}).reasoning_tokens || 0})`;
+    } else {
+      $("chat-note").textContent = "";
+    }
+  }
+}
+
+$("chat-send").addEventListener("click", sendChat);
+$("chat-stop").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+$("chat-input").addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
+});
+$("chat-clear").addEventListener("click", () => {
+  if (chatAbort) chatAbort.abort();
+  chatMessages = [];
+  $("chatlog").innerHTML = `<div class="empty" id="chat-empty">Type a message to talk to the model.</div>`;
+  $("chat-note").textContent = "";
+});
 
 function fmtUptime(s) {
   s = Math.max(0, Math.floor(s));
@@ -235,6 +389,7 @@ async function tick() {
     $("health-text").textContent = "engine online";
     $("uptime").textContent = fmtUptime(d.uptime_s || 0);
     $("model").textContent = d.model || "—";
+    if (d.model) chatModel = d.model;
     $("capacity").innerHTML = fmtNum(d.capacity) + " <small>tokens</small>";
     $("requests").textContent = fmtNum(d.total_requests);
     const liv = d.live || { phase: "idle" };
