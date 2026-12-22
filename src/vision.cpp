@@ -409,7 +409,7 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
 
   uint64_t totalBytes = 0;
   for (const auto &s : items) totalBytes += (s.bytes.size() + 255ull) & ~255ull;
-  arena_ = gpu_.alloc(totalBytes, "vision weights");
+  arena_ = gpu_.alloc_weights(totalBytes, "vision weights");
 
   uint64_t off = 0;
   for (const auto &s : items) {
@@ -582,9 +582,10 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     VitAttnPush at{R("q"), R("k"), R("v"), R("attn_o"), nPatches, heads_, headDim_, attnScale};
     gpu_.dispatch(pipe_["attn"], at, (nPatches + 63u) / 64u, heads_);
     gpu_.barrier();
-    if (!hasCoop && nPatches >= 8192u) {
+    if ((!hasCoop && nPatches >= 8192u) ||
+        (hasCoop && gpu_.info().rdna35 && nPatches >= 4096u)) {
       // Keep large bidirectional attention in its own submission, below the
-      // amdgpu 2 s ring-timeout envelope on RDNA2.
+      // amdgpu 2 s ring-timeout envelope (RDNA2; large images on RDNA 3.5).
       gpu_.submit_wait();
       gpu_.begin();
     }

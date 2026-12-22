@@ -49,6 +49,10 @@ struct Info {
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
   uint32_t maxPush = 0;
+  uint32_t pciVendorId = 0, pciDeviceId = 0;
+  bool rdna35 = false;      // AMD RDNA 3.5 APU: gfx1150 (Strix Point), gfx1151, gfx1152
+  bool gttWeights = false;  // weight arenas go to host-visible (GTT) memory
+  bool subgroupSize32 = false;
 };
 
 class Gpu {
@@ -63,6 +67,10 @@ public:
   // Device-local (preferred) storage buffer; falls back to host-visible
   // memory when the device-local heap cannot hold it.
   Buffer alloc(std::size_t bytes, const char *what);
+  // Streaming weight arena. On RDNA 3.5 APUs (or ENGINE_GTT_WEIGHTS=1) this
+  // uses the host-visible GTT heap, so the small VRAM carve-out stays free for
+  // the working set and for RADV command submission. Same DRAM on an APU.
+  Buffer alloc_weights(std::size_t bytes, const char *what);
   // Device-local memory exportable as a dma-buf (for HSA interop). Throws if
   // the driver lacks VK_EXT_external_memory_dma_buf.
   Buffer alloc_exportable(std::size_t bytes, const char *what);
@@ -143,9 +151,15 @@ public:
 
 private:
   uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
+  // VK_EXT_memory_budget helpers: free bytes left in a heap class, and the
+  // headroom kept free there so RADV can always allocate command submissions
+  // (amdgpu reports "Not enough memory for command submission" when a heap is full).
+  uint64_t heap_free(bool local, bool *known = nullptr) const;
+  uint64_t reserve_bytes(bool local) const;
   Buffer make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
               bool exportable = false);
   bool canExport_ = false;
+  bool hasBudget_ = false; // VK_EXT_memory_budget enabled
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
   bool hasExecProps_ = false;
   bool dumpStats_ = false;

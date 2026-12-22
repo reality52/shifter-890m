@@ -6,10 +6,11 @@ SRC := src
 OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 
-# ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
+# ---- Optional native kernels (HIP via clang) on ROCr / ROCm; HIP_ARCH=gfx1150 for 890M ----
 ROCR_PREFIX ?= $(if $(wildcard probes/rocr-local/root/opt/rocm/include),$(abspath probes/rocr-local/root)/opt/rocm,/opt/rocm)
 ROCR_USR    ?= $(if $(wildcard probes/rocr-local/root/usr/lib),$(abspath probes/rocr-local/root)/usr/lib,)
-HIPCC := clang -x hip --offload-arch=gfx1103 --offload-device-only --no-gpu-bundle-output -nogpulib -nogpuinc -O3 -std=c++17
+HIP_ARCH ?= gfx1103
+HIPCC := clang -x hip --offload-arch=$(HIP_ARCH) --offload-device-only --no-gpu-bundle-output -nogpulib -nogpuinc -O3 -std=c++17
 HSA_INC := -I$(ROCR_PREFIX)/include
 ifneq ($(ROCR_USR),)
   HSA_LINK := -L$(ROCR_PREFIX)/lib -Wl,-rpath-link,$(ROCR_USR) -lhsa-runtime64 -Wl,--disable-new-dtags,-rpath,$(ROCR_PREFIX)/lib:$(ROCR_USR)

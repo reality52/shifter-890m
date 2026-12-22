@@ -158,7 +158,7 @@ class TestServeDefaults(unittest.TestCase):
         self.assertEqual(os.path.realpath(args.model), os.path.realpath(expected_model))
         self.assertTrue(os.path.isabs(args.engine))
         self.assertEqual(os.path.realpath(args.engine), os.path.realpath(expected_engine))
-        expected_cache = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+        expected_cache = os.path.join(os.path.expanduser("~"), ".cache", "shifter-890m")
         self.assertEqual(os.path.normpath(args.cache_dir), os.path.normpath(expected_cache))
 
     def test_defaults_from_repo_root(self):

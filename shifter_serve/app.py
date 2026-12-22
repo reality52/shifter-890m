@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import sys
 import time
 from http.server import ThreadingHTTPServer
@@ -72,6 +73,8 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--layers-per-submit", type=int, default=0,
+                    help="Engine layers per GPU submit for prefill (0: engine default, 1 on RDNA 3.5)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
@@ -107,11 +110,41 @@ def main():
         pass
     sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
     sys.stderr.flush()
-    tLoad = time.time()
-    Handler.model = Model(args)
-    loadSec = time.time() - tLoad
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = _http_url(args.host, srv.server_address[1])
-    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
-    sys.stderr.flush()
-    srv.serve_forever()
+
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+
+    old_handlers = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            old_handlers[sig] = signal.signal(sig, _stop)
+        except (ValueError, OSError, AttributeError):
+            pass
+    model = srv = None
+    try:
+        tLoad = time.time()
+        model = Model(args)
+        Handler.model = model
+        loadSec = time.time() - tLoad
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+        url = _http_url(args.host, srv.server_address[1])
+        sys.stderr.write(f"serving {model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
+        sys.stderr.flush()
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        sys.stderr.write("server: stopping, releasing GPU memory\n")
+        sys.stderr.flush()
+    finally:
+        if srv is not None:
+            close = getattr(srv, "server_close", None)
+            if close is not None:
+                close()
+        if model is not None:
+            close = getattr(model, "close", None)
+            if close is not None:
+                close()
+        for sig, prev in old_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass

@@ -21,7 +21,7 @@ Key `serve.py` flags:
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
 - `--capacity 204800` (sparse virtual KV context limit reported as `max_model_len` in `/v1/models`)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
-- `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
+- `--cache-dir ~/.cache/shifter-890m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
   - **Non-English text:** with `--mtp-vocab V` the MTP draft only picks from the first `V` token ids, which follow
     the BPE merge order and favour English and code. On Italian prose (Qwen4 EXL3, `--spec-k 1`, greedy, 400 tokens)

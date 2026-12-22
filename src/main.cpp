@@ -66,7 +66,7 @@ int main(int argc, char **argv) try {
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
     else if (a == "--chunk") o.chunk = uint32_t(std::stoul(next()));
-    else if (a == "--layers-per-submit") o.layersPerSubmit = uint32_t(std::stoul(next()));
+    else if (a == "--layers-per-submit") { o.layersPerSubmit = uint32_t(std::stoul(next())); o.layersPerSubmitSet = true; }
     else if (a == "--prefill") prefillMode = true;
     else if (a == "--check-decode") checkDecode = true;
     else if (a == "--mtp") o.mtp = true;
@@ -85,6 +85,11 @@ int main(int argc, char **argv) try {
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
   }
+  // Sparse KV strides must be aligned to the sparse buffer alignment (64 KiB on
+  // RADV): capacity * KV bytes per token has to be a multiple of it. A multiple
+  // of 4096 tokens covers every model's KV row size, so round down slightly
+  // instead of falling back to an eager KV allocation that cannot fit in GTT.
+  if (o.capacity > 4096) o.capacity -= o.capacity % 4096;
   if (!layersIn.empty()) {
     // Teacher forcing: IN holds [layers][H] residual inputs (ref x before
     // each layer); run each layer alone at position 0 on fresh state.
@@ -200,6 +205,10 @@ int main(int argc, char **argv) try {
     return 0;
   }
   if (serve) {
+    // The server talks to the worker over pipes: when the server process dies
+    // (even by SIGKILL) the worker's stdin reaches EOF and it exits cleanly.
+    // Do not use PR_SET_PDEATHSIG here: Linux delivers that signal when the
+    // parent *thread* exits, and worker restarts run inside request threads.
     if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
     eng::Model sm(model, spv, o);
     return eng::serve_stdio(sm);

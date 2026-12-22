@@ -48,6 +48,9 @@ class Handler(BaseHTTPRequestHandler):
     _stream_done = False
     _stream_open = False   # a chunked response is in progress
     _responded = False     # a complete response (stream or JSON) was already sent
+    _started_at = time.time()
+    _total_requests = 0
+    _last_stats = None
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
@@ -93,6 +96,16 @@ class Handler(BaseHTTPRequestHandler):
                  "max_model_len": self.model.engine.capacity}]})
         elif self.path.rstrip("/") in ("/health", ""):
             self.send_json(200, {"status": "ok"})
+        elif self.path.rstrip("/") == "/status":
+            m = self.model
+            self.send_json(200, {
+                "status": "ok",
+                "uptime_s": round(time.time() - Handler._started_at, 1),
+                "model": m.name if m else None,
+                "capacity": m.engine.capacity if m else None,
+                "total_requests": Handler._total_requests,
+                "last_stats": Handler._last_stats,
+            })
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
@@ -154,6 +167,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientGone from e
 
     def _build_usage(self, m, stats, reasoning_text):
+        if stats:
+            Handler._last_stats = dict(stats)
+            Handler._last_stats["at"] = time.time()
+            Handler._total_requests += 1
         eff_toks = stats["effective_prompt_tokens"]
         orig_toks = stats["original_prompt_tokens"]
         report_eff = m.compaction_config.report_effective_usage

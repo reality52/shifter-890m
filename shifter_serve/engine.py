@@ -15,7 +15,8 @@ QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
 MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
 PIN_MIN_TOKENS = 256   # ignore tiny background prompts (e.g. title generation)
-PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
+PIN_MAX_TOKENS = 32768 # token cap for pinned prefixes (models with small KV rows)
+PIN_MAX_KV_MIB = 640   # cap pinned KV VRAM per slot (the KV cost depends on the model)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
@@ -31,7 +32,7 @@ SESSION_BASE_SLOT = PIN_SLOTS + 8  # --session-slots: (KV, split-state) slot pai
 SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
 SESSION_MIN_FREE_MIB = 1024  # do not park a conversation when host memory is this low
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
-DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-890m")
 
 
 class ClientGone(Exception):
@@ -94,6 +95,7 @@ class WorkerFailure(RuntimeError):
 # state (see src/serve.cpp); every other error retires the worker.
 WORKER_INPUT_ERRORS = (
     "context capacity exceeded",
+    "GPU memory full",
     "next before any feed",
     "next_spec before any feed",
     "unknown op ",
@@ -115,7 +117,7 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK):
+                 preempt=False, preempt_chunk=FEED_CHUNK, layers_per_submit=0):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -127,6 +129,8 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
+        if layers_per_submit > 0:
+            cmd += ["--layers-per-submit", str(layers_per_submit)]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
         self.p = None
         self.generation = 0  # advances on every worker retirement
@@ -165,14 +169,25 @@ class Engine:
         self.stall_timeout = float(stall_timeout)
         self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
         self.kv_row_bytes = 512
+        self.kv_bytes_per_token = 0  # 0: engine did not report it, use PIN_MAX_TOKENS
+        self._closed = False
         self._spawn()
-        if self.kv_row_bytes != 512:
-            # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
-            self.model_fp = hashlib.sha256(f"{self.model_fp}:kv{self.kv_row_bytes}".encode()).hexdigest()[:32]
-        if self.stall_timeout > 0:
-            threading.Thread(target=self._stall_watchdog, daemon=True).start()
-        if self.cache_dir:
-            self._load_disk_cache()
+        try:
+            if self.kv_row_bytes != 512:
+                # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
+                self.model_fp = hashlib.sha256(f"{self.model_fp}:kv{self.kv_row_bytes}".encode()).hexdigest()[:32]
+            if self.stall_timeout > 0:
+                threading.Thread(target=self._stall_watchdog, daemon=True).start()
+            if self.cache_dir:
+                self._load_disk_cache()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        """Stop the worker so the GPU memory it holds is released."""
+        self._closed = True
+        self._retire_worker()
 
     def _spawn(self):
         """Start the worker and consume its startup hello."""
@@ -186,6 +201,7 @@ class Engine:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
+            self.kv_bytes_per_token = int(hello.get("kv_bytes_per_token", 0) or 0)
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -242,6 +258,9 @@ class Engine:
         Callers hold Engine.lock; the generation advances even if the restart
         fails, and the failed request is not replayed.
         """
+        if self._closed:
+            self._retire_worker()
+            return
         self.generation += 1
         self.tokens = []
         self.active = {}
@@ -295,6 +314,7 @@ class Engine:
             self.active = {}
             self.live_owner = "active"
             self.fg_saved_tokens = None
+            self.prompt_snapshot = None
             raise
         except WorkerFailure as e:
             self._recover(e)
@@ -456,6 +476,14 @@ class Engine:
             except OSError:
                 pass
 
+    def _pin_token_limit(self):
+        """Longest prefix worth pinning: PIN_MAX_KV_MIB of KV for this model's KV size."""
+        limit = PIN_MAX_TOKENS
+        if self.kv_bytes_per_token > 0:
+            by_bytes = (PIN_MAX_KV_MIB * 1024 * 1024) // self.kv_bytes_per_token
+            limit = min(limit, max(PIN_MIN_TOKENS, int(by_bytes)))
+        return limit
+
     def _choose_pin_slot(self):
         for slot in range(PIN_SLOTS):
             if slot not in self.pinned:
@@ -538,7 +566,7 @@ class Engine:
                     continue
                 toks = meta["tokens"]
                 pos = len(toks)
-                if not (PIN_MIN_TOKENS <= pos <= PIN_MAX_TOKENS and pos < self.capacity):
+                if not (PIN_MIN_TOKENS <= pos <= self._pin_token_limit() and pos < self.capacity):
                     continue
                 if prefix_key(self.model_fp, toks) != key:
                     continue
@@ -552,7 +580,12 @@ class Engine:
         for _, key, toks, kv_path, _ in candidates[:PIN_SLOTS]:
             slot = self._choose_pin_slot()
             t0 = time.time()
-            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
+            try:
+                res = self.call(op="load_snapshot", slot=slot, path=kv_path)
+            except WorkerFailure as exc:
+                sys.stderr.write(f"cache: skipped pinned@{len(toks)} ({exc})\n")
+                self.disk_pins.pop(key, None)
+                continue
             if res.get("ok"):
                 self.pinned[slot] = {"tokens": list(toks), "key": key, "last_used": time.monotonic()}
                 mib = os.path.getsize(kv_path) / (1024 * 1024)
@@ -678,7 +711,7 @@ class Engine:
         """
         self.ensure_active_live()
         self.fg_saved_tokens = None
-        if len(prompt) >= self.capacity:
+        if len(prompt) > self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
         if split is None or not 0 < split <= len(prompt):
             split = len(prompt)
@@ -770,7 +803,7 @@ class Engine:
 
         checkpoints = {}
         if sys_split and done < sys_split < len(prompt) and not crosses_image(sys_split):
-            if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
+            if PIN_MIN_TOKENS <= sys_split <= self._pin_token_limit():
                 checkpoints[sys_split] = "pin"
             elif sys_split >= 64:
                 checkpoints[sys_split] = "active_sys"
@@ -886,7 +919,7 @@ class Engine:
         or clobbering the active conversation or pinned system prompts."""
         self.ensure_active_live()
         self.fg_saved_tokens = None
-        if len(prompt) >= self.capacity:
+        if len(prompt) > self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
         saved_live = False
         saved_tokens = self.tokens
@@ -894,7 +927,7 @@ class Engine:
         gen = self.generation
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
-        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+        if 0 < len(self.tokens) <= self._pin_token_limit():
             self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
             saved_live = True
         try:

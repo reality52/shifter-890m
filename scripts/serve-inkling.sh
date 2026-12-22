@@ -7,4 +7,6 @@ exec .venv/bin/python serve.py \
   --model models/inkling2/Inkling-2-Mini-SHI4.gguf \
   --draft models/inkling2/Inkling-2-Mini-DSpark.gguf \
   --port "${PORT:-8000}" \
+  --capacity "${CAPACITY:-65536}" \
+  --layers-per-submit "${LAYERS_PER_SUBMIT:-1}" \
   "$@"

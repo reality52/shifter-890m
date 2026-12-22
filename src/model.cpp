@@ -55,6 +55,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
+  // RDNA 3.5 APUs (Strix Point / Radeon 890M, gfx1150): default to one layer
+  // per submission (unless the user chose one) to keep each GPU job short.
+  if (gpu_.info().rdna35 && !opt_.layersPerSubmitSet && opt_.layersPerSubmit > 1)
+    opt_.layersPerSubmit = 1;
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
@@ -160,7 +164,6 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     throw sq::Error("model geometry differs from the kernels' assumptions");
 
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
-  upload_weights();
 
   // Scratch regions.
   uint64_t at = 0;
@@ -234,6 +237,9 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
   io_ = gpu_.alloc_host(ioEmbedOff_ + uint64_t(opt_.chunk) * H * 4, "io");
   alloc_batch();
+  // Upload weights after the working set so scratch/state/KV claim the
+  // device-local heap first and weight arenas fall back to GTT as needed.
+  upload_weights();
   if (opt_.a4 && opt_.a4hsa) {
     if (opt_.hipDir.empty())
       opt_.hipDir = spv.parent_path() / "hip";
@@ -390,8 +396,8 @@ void Model::upload_weights() {
           std::memcpy(packedCore.data() + r * rowBytes, hwCore.data + uint64_t(id) * rowBytes, rowBytes);
           packedScale[r] = srcScale[id];
         }
-        mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
-        mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
+        mtpHeadCore_ = gpu_.alloc_weights(packedCore.size(), "mtp head core");
+        mtpHeadScale_ = gpu_.alloc_weights(packedScale.size() * 2, "mtp head scale");
         gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
         gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
       }
@@ -420,7 +426,7 @@ void Model::upload_weights() {
   }
   for (std::size_t a = 0; a < used.size(); ++a)
     arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(used[a], "weight arena")
-                              : gpu_.alloc(used[a], "weight arena"));
+                              : gpu_.alloc_weights(used[a], "weight arena"));
   for (auto &n : names) {
     if (!ck_.has_tensor(n))
       continue; // derived A4 plane, filled on the GPU
@@ -532,9 +538,11 @@ void Model::reset() {
     if (kvCommitted_ > 0)
       gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
                             uint64_t(kvCommitted_) * kvElemBytes_);
-  } else {
+  } else if (kv_.buffer) {
     gpu_.fill_zero(kv_);
   }
+  if (kvSwa_.buffer)
+    gpu_.fill_zero(kvSwa_);
 }
 
 // Final norm of the residual in scratch x, A8 + rotation, SQ6 head into the
@@ -833,10 +841,18 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   return out;
 }
 
+uint64_t Model::kv_snapshot_bytes(uint32_t pos) const {
+  const uint32_t nSlices = kv_slice_count();
+  if (kvSwaRing_ > 0)
+    return uint64_t(nSlices) * pos * kvElemBytes_ +
+           uint64_t(kvSwaSlices_) * kvSwaRing_ * kvElemBytes_;
+  return uint64_t(nSlices) * pos * kvElemBytes_;
+}
+
 uint32_t Model::kv_slice_count() const {
   const auto &c = ck_.config();
   if (isInkling_)
-    return inkSlots_ * 2 * c.kvHeads;
+    return inkFullSlots_ * 2 * c.kvHeads;
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
@@ -1068,7 +1084,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
-    uint64_t need = uint64_t(nSlices) * sliceBytes;
+    uint64_t need = kv_snapshot_bytes(pos_);
     if (sn.kv.size < need) {
       gpu_.free(sn.kv);
       sn.kv = gpu_.alloc(need, "snapshot kv");
@@ -1100,6 +1116,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   if (saveKv && pos_ > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
+    if (kvSwa_.buffer)
+      gpu_.copy(kvSwa_, 0, sn.kv, uint64_t(nSlices) * sliceBytes, kvSwa_.size);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1156,6 +1174,8 @@ bool Model::restore(uint32_t slot) {
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
+    if (kvSwa_.buffer)
+      gpu_.copy(sn.kv, uint64_t(nSlices) * sliceBytes, kvSwa_, 0, kvSwa_.size);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1234,7 +1254,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
-  const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
+  const uint64_t kvBytes = kv_snapshot_bytes(sn.pos);
   if (sn.kv.size < kvBytes)
     return false;
 
@@ -1338,7 +1358,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
-      hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
+      hdr.kvBytes != kv_snapshot_bytes(hdr.pos) ||
       (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
       hdr.hiddenCount != needHidden)
     return false;

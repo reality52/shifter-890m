@@ -11,7 +11,7 @@ Model-specific architecture, prefill & drafter breakdowns, performance measureme
 ## Architecture summary
 
 - **Target architecture:** Looped MoE (`24` physical / `48` virtual layers) + `situ` + sparse conv (`sconv`) + `DFlare` (`128` experts, `8` active).
-- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H128`) experts + `int8-channel` dense weights (`16.70 GiB` Vulkan resident @ `204,800` default virtual sparse paged KV capacity, `192+12 MiB` physical per 1K tokens).
+- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H128`) experts + `int8-channel` dense weights (`15.5 GiB` Vulkan resident at `--chunk 1024`, `--capacity 65536`; KV split: `32 KiB` sparse full-attention per token + `320 MiB` sliding-window ring).
 - **Separate DSpark drafter (`--draft`):** `Inkling-2-Mini-DSpark.gguf` (`405.5 MiB`, `96 MiB` KV), 3-layer block + pre-folded Markov speculative drafter (`markov.fold.*`) running at adaptive `K=7` across the full `200,058`-token vocabulary.
 - **Thinking control:** Continuous `reasoning_effort` (`0.0–0.99` or presets `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`/`"max"`) plus a hard no-think prefill when thinking is off without `tools`.
 
@@ -40,7 +40,8 @@ Measured with `Inkling-2-Mini-SHI4.gguf` (`16.70 GiB` resident) and full-vocab `
   - `blk.attn` (two-phase barrier-free FP16 WMMA `dspark_attn.comp`): **`0.035 ms`** (`pos=49`) / **`0.407 ms`** (`pos=4000`, down from `1.089 ms` scalar)
   - `markov.ctx` (batched `gemv_bf16_b`): **`0.108–0.111 ms`** (down from `0.624 ms`)
   - Target verify (`T=2..8` `gemv_shi4_b.comp` + two-phase split-K WMMA `inkling_attn_b.comp` + batched `inkling_ctrl_apply` + `gemv_f32_b` router): `T=4` verify dropped `106.1 → 90.8–94.7 ms` (`attn.core` `16.82 → 5.37–5.54 ms`, `3.1×` faster; 100% `argmax` match across `T=2..8`), with zero-replay `sconv` ring-snapshot rollback in `0.62–2.19 ms`.
-- **Cache persistence:** Disk prefix cache persistence (`~/.cache/shifter-780m/`) stores target KV/conv snapshots alongside DSpark KV and taps.
+- **Split KV (sliding-window ring):** 20 of the 24 physical layers are sliding-window (`swaWindow=1024`), so 40 of the 48 virtual slots only need the last `swaWindow` keys: they live in a 2048-position ring buffer (`320 MiB`), while the 8 full-attention slots use the sparse paged KV (`32 KiB`/token, `2 GiB` virtual at 65,536 positions). `--chunk` is clamped to `swaWindow` for Inkling so the ring stays small (`--chunk 1024`: prefill 771 tok/s vs 954 at 4096). Snapshots/restores copy the full-attention rows for `pos` plus the whole ring; `kv_slice_count()` is 128 slices, so pin files written by older builds (768 slices) are rejected. On the 24 GiB / 890M setup a 60K prefill uses 18.1 GiB, 20.9 GiB with a KV snapshot.
+- **Cache persistence:** Disk prefix cache persistence (`~/.cache/shifter-890m/`) stores target KV/conv snapshots alongside DSpark KV and taps.
 
 ---
 

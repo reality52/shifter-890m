@@ -373,14 +373,16 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
 
-  if (hasCoop && !opt_.mmproj.empty())
+  const bool lateWeights = !hasCoop || gpu_.info().rdna35;
+  if (hasCoop && !lateWeights && !opt_.mmproj.empty())
     vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
 
-  // RDNA2: defer the weight upload until after the working set (scratch, state,
-  // pre-committed KV/QSA slabs, spec buffers, batch) has claimed VRAM. Otherwise
-  // the 13-14 GiB of weight arenas fill the carve first and everything else is
-  // evicted into GTT (verified 3.48x attn.core slowdown + 2 s ring timeouts).
-  if (hasCoop)
+  // RDNA2 and RDNA 3.5 (gfx1150 / 890M): defer the weight upload until after
+  // the working set (scratch, state, pre-committed KV/QSA slabs, spec buffers,
+  // batch) has claimed the device-local heap. Otherwise the 13-14 GiB of weight
+  // arenas fill the carve-out first and everything else is evicted into GTT
+  // (verified 3.48x attn.core slowdown + 2 s ring timeouts on 780M).
+  if (hasCoop && !lateWeights)
     qwen4_upload_weights();
 
   // Decode scratch buffer
@@ -504,9 +506,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
   qwen4_alloc_batch();
 
-  if (!hasCoop) {
-    // Pre-commit the initial sparse KV/QSA slabs while VRAM is still free, then
-    // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
+  if (lateWeights) {
+    // Pre-commit the initial sparse KV/QSA slabs while the device-local heap
+    // is still free, then upload weights (hot tensors first) so
+    // batch_/kv_/state_ stay resident.
     ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
     qwen4_upload_weights();
     if (!opt_.mmproj.empty())
@@ -663,8 +666,8 @@ void Model::qwen4_upload_weights() {
           std::memcpy(packedCore.data() + r * rowBytes, hwCore.data + uint64_t(id) * rowBytes, rowBytes);
           packedScale[r] = srcScale[id];
         }
-        mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
-        mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
+        mtpHeadCore_ = gpu_.alloc_weights(packedCore.size(), "mtp head core");
+        mtpHeadScale_ = gpu_.alloc_weights(packedScale.size() * 2, "mtp head scale");
         gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
         gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
       } else if (hw.codec == sq::Codec::EXL3) {
@@ -676,8 +679,8 @@ void Model::qwen4_upload_weights() {
           std::fprintf(stderr, "qwen4 upload: mtp shortlist decode (%zu ids) in %.2f s\n",
                        mtpVocabIds_.size(),
                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tShort).count());
-        mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
-        mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
+        mtpHeadCore_ = gpu_.alloc_weights(packedCore.size(), "mtp head core");
+        mtpHeadScale_ = gpu_.alloc_weights(packedScale.size() * 2, "mtp head scale");
         gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
         gpu_.upload(mtpHeadScale_, 0, packedScale.data(), packedScale.size() * 2);
       }
@@ -714,7 +717,7 @@ void Model::qwen4_upload_weights() {
   auto tAlloc = std::chrono::steady_clock::now();
   uint64_t arenaBytes = 0;
   for (std::size_t a = 0; a < used.size(); ++a) {
-    arenas_.push_back(gpu_.alloc(used[a], "weight arena"));
+    arenas_.push_back(gpu_.alloc_weights(used[a], "weight arena"));
     arenaBytes += used[a];
   }
   if (opt_.verbose)

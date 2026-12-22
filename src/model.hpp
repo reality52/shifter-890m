@@ -30,6 +30,7 @@ struct Options {
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
   uint32_t layersPerSubmit = 2; // prefill layers per GPU submission
+  bool layersPerSubmitSet = false; // user passed --layers-per-submit
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
@@ -73,6 +74,12 @@ public:
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
   uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
+  // Real KV bytes per token position across all slices (what a KV snapshot
+  // and the live paged cache pay for one position).
+  uint64_t kv_bytes_per_token() const { return kvBytesPerToken_ ? kvBytesPerToken_ : uint64_t(kv_slice_count()) * kvElemBytes_; }
+  // Bytes needed for the KV part of a snapshot at `pos` (Inkling: full layers
+  // plus the whole sliding-window ring).
+  uint64_t kv_snapshot_bytes(uint32_t pos) const;
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -265,7 +272,7 @@ private:
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
-  vk::Buffer scratch_, state_, kv_, io_, batch_;
+  vk::Buffer scratch_, state_, kv_, kvSwa_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
@@ -276,6 +283,12 @@ private:
   bool isInkling_ = false;
   bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;
+  uint32_t inkFullSlots_ = 0;            // Inkling: full-attention KV slots in the sparse buffer
+  std::vector<uint8_t> inkSlotSwa_;      // Inkling: per slot, 1 = sliding-window ring buffer
+  std::vector<uint32_t> inkSlotBufIdx_;  // Inkling: per slot, slice index in its KV buffer
+  uint32_t kvSwaRing_ = 0;               // Inkling: ring size in positions (0 = no ring)
+  uint32_t kvSwaSlices_ = 0;             // Inkling: 2 * kvHeads per SWA slot
+  uint64_t kvBytesPerToken_ = 0;         // reported to the server (0 = derive from slices)
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
   int32_t pleTokenRing_[2] = {-1, -1};

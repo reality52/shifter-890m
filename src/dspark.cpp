@@ -247,7 +247,7 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
     used[a] += sz;
   }
   for (std::size_t a = 0; a < used.size(); ++a)
-    arenas_.push_back(gpu_.alloc(used[a], "dspark weights"));
+    arenas_.push_back(gpu_.alloc_weights(used[a], "dspark weights"));
   for (auto &n : uploadNames) {
     const Placed &pl = placed_[n];
     gpu_.upload(arenas_[pl.arena], pl.off, base + entries[n].offset, entries[n].bytes);

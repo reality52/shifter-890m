@@ -139,7 +139,8 @@ class Model:
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             layers_per_submit=getattr(args, "layers_per_submit", 0))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -153,6 +154,12 @@ class Model:
             self._bg_thread.start()
         if g is not None:
             del g
+
+    def close(self):
+        """Stop the background thread and the engine worker."""
+        self._bg_stop = True
+        self._bg_event.set()
+        self.engine.close()
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):

@@ -1,5 +1,6 @@
 #include "vk.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,25 @@ Gpu::Gpu(bool verbose) {
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
+  info_.pciVendorId = props.properties.vendorID;
+  info_.pciDeviceId = props.properties.deviceID;
+  // RDNA 3.5 APUs: Strix Point gfx1150 (Radeon 880M/890M, PCI 0x150e),
+  // Strix Halo gfx1151 (8050S/8060S, 0x1586), Krackan gfx1152 (840M/860M, 0x1114).
+  // Marketing names cover Gorgon Point refreshes and passthrough setups.
+  {
+    const bool amd = info_.pciVendorId == 0x1002;
+    const uint32_t did = info_.pciDeviceId;
+    const bool idMatch = did == 0x150eu || did == 0x1586u || did == 0x1114u;
+    const std::string &nm = info_.name;
+    const bool nameMatch = nm.find("890M") != std::string::npos ||
+                           nm.find("880M") != std::string::npos ||
+                           nm.find("860M") != std::string::npos ||
+                           nm.find("840M") != std::string::npos ||
+                           nm.find("8060S") != std::string::npos ||
+                           nm.find("8050S") != std::string::npos ||
+                           nm.find("8040S") != std::string::npos;
+    info_.rdna35 = amd && (idMatch || nameMatch);
+  }
 
   uint32_t ne = 0;
   vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ne, nullptr);
@@ -68,13 +88,61 @@ Gpu::Gpu(bool verbose) {
   // ENGINE_NO_WMMA=1 forces the RDNA2 (no cooperative matrix) code path on
   // hardware that does expose it, so RDNA3/780M maintainers can exercise the
   // fallbacks without a 680M.
-  if (!std::getenv("ENGINE_NO_WMMA") &&
-      has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+  if (const char *gw = std::getenv("ENGINE_GTT_WEIGHTS"); gw && *gw)
+    info_.gttWeights = std::strcmp(gw, "0") != 0;
+  else
+    info_.gttWeights = info_.rdna35;
+  // Cooperative matrix (WMMA): verify the exact 16x16x16 subgroup shapes the
+  // shaders declare (int8->int32 and fp16->fp32). Skip the query on non-RADV
+  // drivers: AMDVLK crashes inside it on RDNA 3.5 under Windows.
+  bool wantCoop = !std::getenv("ENGINE_NO_WMMA") &&
+                  has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+  // Load through the instance so an older libvulkan loader (without the
+  // symbol exported) still links and runs; skip the check if it is absent.
+  auto getCoopProps = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+      vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+  if (wantCoop && getCoopProps && info_.name.find("RADV") != std::string::npos) {
+    uint32_t nc = 0;
+    std::vector<VkCooperativeMatrixPropertiesKHR> cm;
+    VkResult r = getCoopProps(phys_, &nc, nullptr);
+    if (r == VK_SUCCESS && nc > 0) {
+      cm.assign(nc, VkCooperativeMatrixPropertiesKHR{
+                        VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+      r = getCoopProps(phys_, &nc, cm.data());
+    }
+    bool i8 = false, f16 = false;
+    if (r == VK_SUCCESS) {
+      for (const auto &p : cm) {
+        if (p.scope != VK_SCOPE_SUBGROUP_KHR || p.MSize != 16u || p.NSize != 16u ||
+            p.KSize != 16u || p.saturatingAccumulation)
+          continue;
+        if ((p.AType == VK_COMPONENT_TYPE_SINT8_KHR || p.AType == VK_COMPONENT_TYPE_UINT8_KHR) &&
+            (p.BType == VK_COMPONENT_TYPE_SINT8_KHR || p.BType == VK_COMPONENT_TYPE_UINT8_KHR) &&
+            p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+            p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+          i8 = true;
+        if (p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+            p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+            p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+            p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+          f16 = true;
+      }
+    }
+    if (!(i8 && f16)) {
+      std::fprintf(stderr, "vk: VK_KHR_cooperative_matrix present but the required 16x16x16 "
+                           "subgroup configs (int8=%d fp16=%d) are missing; using the "
+                           "non-WMMA fallback\n", int(i8), int(f16));
+      wantCoop = false;
+    }
+  }
+  if (wantCoop) {
     want.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     info_.cooperativeMatrix = true;
   }
-  if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+  if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
     want.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    hasBudget_ = true;
+  }
   if (has_ext(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
       has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
     want.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
@@ -148,6 +216,37 @@ Gpu::Gpu(bool verbose) {
   info_.sparseBuffer = availFeats.sparseBinding && availFeats.sparseResidencyBuffer &&
                        (famProps.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
 
+  // Enable only features the device really offers. Required ones fail below
+  // with a clear message; optional ones (fp64, subgroup size control, ...) are
+  // enabled only when present, instead of making vkCreateDevice fail.
+  VkPhysicalDeviceVulkan13Features av13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  VkPhysicalDeviceVulkan12Features av12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &av13};
+  VkPhysicalDeviceVulkan11Features av11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &av12};
+  VkPhysicalDeviceFeatures2 av2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &av11};
+  vkGetPhysicalDeviceFeatures2(phys_, &av2);
+  VkPhysicalDeviceSubgroupSizeControlProperties sscProps{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+  VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sscProps};
+  vkGetPhysicalDeviceProperties2(phys_, &p2);
+  info_.subgroupSize32 = av13.subgroupSizeControl && av13.computeFullSubgroups &&
+                         sscProps.minSubgroupSize <= 32u && sscProps.maxSubgroupSize >= 32u &&
+                         (sscProps.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+  if (!info_.subgroupSize32)
+    std::fprintf(stderr, "vk: warning: 32-wide subgroup control is unavailable; shaders assume wave32\n");
+  auto require = [](bool have, const char *name) {
+    if (!have)
+      throw Error(std::string("GPU/driver is missing required Vulkan feature: ") + name);
+  };
+  require(av13.synchronization2, "synchronization2");
+  require(av13.maintenance4, "maintenance4");
+  require(av12.bufferDeviceAddress, "bufferDeviceAddress");
+  require(av12.storageBuffer8BitAccess, "storageBuffer8BitAccess");
+  require(av12.shaderInt8, "shaderInt8");
+  require(av12.shaderFloat16, "shaderFloat16");
+  require(av12.scalarBlockLayout, "scalarBlockLayout");
+  require(av12.vulkanMemoryModel, "vulkanMemoryModel");
+  require(av11.storageBuffer16BitAccess, "storageBuffer16BitAccess");
+  require(av2.features.shaderInt64, "shaderInt64");
   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR execProps{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
   execProps.pipelineExecutableInfo = VK_TRUE;
@@ -166,9 +265,9 @@ Gpu::Gpu(bool verbose) {
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.pNext = tail;
   f13.synchronization2 = VK_TRUE;
-  f13.subgroupSizeControl = VK_TRUE;
-  f13.computeFullSubgroups = VK_TRUE;
-  f13.shaderIntegerDotProduct = VK_TRUE;
+  f13.subgroupSizeControl = info_.subgroupSize32 ? VK_TRUE : VK_FALSE;
+  f13.computeFullSubgroups = info_.subgroupSize32 ? VK_TRUE : VK_FALSE;
+  f13.shaderIntegerDotProduct = av13.shaderIntegerDotProduct ? VK_TRUE : VK_FALSE;
   f13.maintenance4 = VK_TRUE;
   VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
   f12.bufferDeviceAddress = VK_TRUE;
@@ -181,8 +280,8 @@ Gpu::Gpu(bool verbose) {
   f11.storageBuffer16BitAccess = VK_TRUE;
   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
   f2.features.shaderInt64 = VK_TRUE;
-  f2.features.shaderInt16 = VK_TRUE;
-  f2.features.shaderFloat64 = VK_TRUE;
+  f2.features.shaderInt16 = av2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
+  f2.features.shaderFloat64 = av2.features.shaderFloat64 ? VK_TRUE : VK_FALSE;
   if (info_.sparseBuffer) {
     f2.features.sparseBinding = VK_TRUE;
     f2.features.sparseResidencyBuffer = VK_TRUE;
@@ -259,9 +358,9 @@ Gpu::Gpu(bool verbose) {
     const char *xdg = std::getenv("XDG_CACHE_HOME");
     const char *home = std::getenv("HOME");
     if (xdg && xdg[0])
-      pipeCachePath_ = std::filesystem::path(xdg) / "shifter-780m" / "pipeline.cache";
+      pipeCachePath_ = std::filesystem::path(xdg) / "shifter-890m" / "pipeline.cache";
     else if (home && home[0])
-      pipeCachePath_ = std::filesystem::path(home) / ".cache" / "shifter-780m" / "pipeline.cache";
+      pipeCachePath_ = std::filesystem::path(home) / ".cache" / "shifter-890m" / "pipeline.cache";
     std::vector<char> cacheBytes;
     if (!pipeCachePath_.empty()) {
       std::ifstream cin(pipeCachePath_, std::ios::binary);
@@ -279,14 +378,16 @@ Gpu::Gpu(bool verbose) {
   staging_ = alloc_host(stagingBytes, "staging");
   if (verbose)
     std::fprintf(stderr,
-                 "vk: %s, device-local %.2f GiB (budget %.2f), host %.2f GiB (budget %.2f), "
-                 "int8 dot accelerated %d, cooperative matrix %d, sparse %d, push %u, "
-                 "queue %s (prio %s)\n",
-                 info_.name.c_str(), info_.deviceLocalBytes / 1073741824.0,
+                 "vk: %s [%04x:%04x%s], device-local %.2f GiB (budget %.2f), host %.2f GiB "
+                 "(budget %.2f), int8 dot accelerated %d, cooperative matrix %d, sparse %d, "
+                 "push %u, queue %s (prio %s), wave32 %d, gtt-weights %d\n",
+                 info_.name.c_str(), info_.pciVendorId, info_.pciDeviceId,
+                 info_.rdna35 ? " RDNA3.5" : "", info_.deviceLocalBytes / 1073741824.0,
                  info_.deviceLocalBudget / 1073741824.0, info_.hostBytes / 1073741824.0,
                  info_.hostBudget / 1073741824.0, info_.integerDot4x8Accelerated,
                  info_.cooperativeMatrix, info_.sparseBuffer, info_.maxPush,
-                 isAsyncCompute ? "async-compute" : "gfx", useLowPrio ? "low" : "medium");
+                 isAsyncCompute ? "async-compute" : "gfx", useLowPrio ? "low" : "medium",
+                 info_.subgroupSize32, info_.gttWeights);
 }
 
 Gpu::~Gpu() {
@@ -339,6 +440,43 @@ uint32_t Gpu::find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPro
   return UINT32_MAX;
 }
 
+uint64_t Gpu::heap_free(bool local, bool *known) const {
+  if (known)
+    *known = false;
+  if (!hasBudget_)
+    return UINT64_MAX;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT b{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+  VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b};
+  vkGetPhysicalDeviceMemoryProperties2(phys_, &mp2);
+  uint64_t freeBytes = 0;
+  for (uint32_t i = 0; i < mem_.memoryHeapCount; ++i) {
+    bool isLocal = (mem_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    if (isLocal != local)
+      continue;
+    if (b.heapBudget[i] > b.heapUsage[i])
+      freeBytes += b.heapBudget[i] - b.heapUsage[i];
+  }
+  if (known)
+    *known = true;
+  return freeBytes;
+}
+
+uint64_t Gpu::reserve_bytes(bool local) const {
+  // Keep some of each heap unused for driver allocations (RADV command
+  // submission buffers, page tables). ENGINE_GPU_RESERVE_MB overrides the
+  // device-local reserve; the host-visible reserve is capped at 64 MiB.
+  uint64_t localMb = 256, hostMb = 64;
+  if (const char *e = std::getenv("ENGINE_GPU_RESERVE_MB"); e && *e) {
+    long v = std::strtol(e, nullptr, 10);
+    if (v >= 0) {
+      localMb = uint64_t(v);
+      hostMb = std::min<uint64_t>(localMb, 64u);
+    }
+  }
+  return (local ? localMb : hostMb) << 20;
+}
+
 Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
                  bool exportable) {
   Buffer b;
@@ -382,16 +520,53 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
 
 Buffer Gpu::alloc(std::size_t bytes, const char *what) {
   bytes = (bytes + 255) & ~std::size_t(255);
-  Buffer b = make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what);
-  if (!b.buffer) {
-    // Device-local heap is full: GTT (host-visible) memory is the same DRAM on an APU.
-    b = make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-             UINT32_MAX, what);
+  bool known = false;
+  const uint64_t freeLocal = heap_free(true, &known);
+  const uint64_t freeHost = heap_free(false);
+  const VkMemoryPropertyFlags hostProps =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  // Do not fill a heap to the last byte: RADV needs room for its command
+  // submission allocations. GTT (host-visible) is the same DRAM on an APU.
+  const bool localFits = !known || freeLocal >= bytes + reserve_bytes(true);
+  const bool hostFits = !known || freeHost >= bytes + reserve_bytes(false);
+  Buffer b;
+  if (localFits) {
+    b = make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what);
+    if (!b.buffer && hostFits)
+      b = make(bytes, hostProps, UINT32_MAX, what);
+  } else if (hostFits) {
+    b = make(bytes, hostProps, UINT32_MAX, what);
   }
-  if (!b.buffer)
+  if (!b.buffer) {
     throw Error(std::string("out of GPU memory allocating ") + what + " (" +
-                std::to_string(bytes >> 20) + " MiB)");
+                std::to_string(bytes >> 20) + " MiB; device-local free " +
+                std::to_string(freeLocal == UINT64_MAX ? 0 : freeLocal >> 20) + " MiB, host free " +
+                std::to_string(freeHost == UINT64_MAX ? 0 : freeHost >> 20) + " MiB). "
+                "Shorten the context or prompt, start the server with --cache-dir '' to skip "
+                "pinned KV caches, or raise the GTT size (amdgpu.gttsize)");
+  }
   return b;
+}
+
+Buffer Gpu::alloc_weights(std::size_t bytes, const char *what) {
+  bytes = (bytes + 255) & ~std::size_t(255);
+  if (info_.gttWeights) {
+    // Host-visible coherent memory is the GTT heap on RADV; on an APU it is
+    // the same DRAM. Keeping weights out of the VRAM carve-out leaves room for
+    // the working set and for RADV command submission, which gfx1150 needs to
+    // avoid "Not enough memory for command submission". Stop before the heap
+    // is completely full and let alloc() use the other heap.
+    bool known = false;
+    uint64_t freeHost = heap_free(false, &known);
+    if (!known || freeHost >= bytes + reserve_bytes(false)) {
+      Buffer b = make(bytes,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      UINT32_MAX, what);
+      if (b.buffer)
+        return b;
+    }
+  }
+  return alloc(bytes, what);
 }
 
 Buffer Gpu::alloc_exportable(std::size_t bytes, const char *what) {
@@ -472,23 +647,53 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mafi};
   mai.allocationSize = slabBytes;
-  mai.memoryTypeIndex = b.sparseMemType;
+  const uint32_t localType = b.sparseMemType;
+  const uint32_t hostType = find_memory(b.sparseTypeBits,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                        0);
+  // Keep headroom in each heap for RADV's own allocations (command submission
+  // buffers). Without it, a full heap makes vkQueueSubmit fail with
+  // "Not enough memory for command submission" and context loss instead of a
+  // clean error.
+  bool known = false;
+  const uint64_t freeLocal = heap_free(true, &known);
+  const uint64_t freeHost = heap_free(false);
+  const uint64_t resLocal = reserve_bytes(true), resHost = reserve_bytes(false);
+  const bool localFits = !known || freeLocal >= slabBytes + resLocal;
+  const bool hostFits = hostType != UINT32_MAX && hostType != localType &&
+                        (!known || freeHost >= slabBytes + resHost);
   VkDeviceMemory slab = VK_NULL_HANDLE;
-  VkResult ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
-  if (ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) {
+  VkResult ar = VK_ERROR_OUT_OF_HOST_MEMORY;
+  bool usedHost = false;
+  if (localFits) {
+    mai.memoryTypeIndex = localType;
+    ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+  }
+  if (ar != VK_SUCCESS && hostFits) {
     // Device-local heap is full: on an APU the GTT (host-visible) heap is the same DRAM,
     // exactly like Gpu::alloc() falls back. Bind this slab from a host-visible type instead.
-    uint32_t t = find_memory(b.sparseTypeBits,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-    if (t != UINT32_MAX && t != b.sparseMemType) {
-      mai.memoryTypeIndex = t;
-      ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
-      if (ar == VK_SUCCESS)
-        std::fprintf(stderr, "vk: %s: device-local heap full, slab of %.1f MiB bound from host-visible (GTT) memory\n",
-                     what, double(slabBytes) / 1048576.0);
-    }
+    mai.memoryTypeIndex = hostType;
+    slab = VK_NULL_HANDLE;
+    ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+    usedHost = ar == VK_SUCCESS;
   }
-  check(ar, what);
+  if (ar != VK_SUCCESS) {
+    char msg[512];
+    std::snprintf(msg, sizeof msg,
+                  "GPU memory full: cannot commit a %.1f MiB %s (device-local free %.1f MiB, "
+                  "host free %.1f MiB, reserve %.1f/%.1f MiB). Shorten the context or prompt, "
+                  "start with --cache-dir '' to skip pinned KV caches, or raise the GTT size "
+                  "(amdgpu.gttsize)",
+                  double(slabBytes) / 1048576.0, what,
+                  freeLocal == UINT64_MAX ? 0.0 : double(freeLocal) / 1048576.0,
+                  freeHost == UINT64_MAX ? 0.0 : double(freeHost) / 1048576.0,
+                  double(resLocal) / 1048576.0, double(resHost) / 1048576.0);
+    throw Error(msg);
+  }
+  if (usedHost)
+    std::fprintf(stderr, "vk: %s: device-local heap full, slab of %.1f MiB bound from host-visible (GTT) memory\n",
+                 what, double(slabBytes) / 1048576.0);
 
   std::vector<VkSparseMemoryBind> binds(nSlices);
   for (uint32_t s = 0; s < nSlices; ++s) {
@@ -587,7 +792,12 @@ void Gpu::submit() {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
-  check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+  VkResult r = vkQueueSubmit(queue_, 1, &si, fence_);
+  if (r == VK_ERROR_DEVICE_LOST)
+    throw Error("vkQueueSubmit: GPU context lost (amdgpu ring timeout or out of memory for "
+                "command submission). Lower --layers-per-submit, lower --capacity, free RAM, "
+                "or use a smaller checkpoint (Qwen4 EXL3 3.17bpw / Inkling-2-Mini) on 32 GB APUs");
+  check(r, "vkQueueSubmit");
 }
 
 void Gpu::wait() {
@@ -795,6 +1005,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub{
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
   sub.requiredSubgroupSize = 32;
+  const bool wave32 = info_.subgroupSize32;
   VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   bool wantIsa = hasExecProps_ && !dumpIsaFilter_.empty() &&
                  (dumpIsaFilter_ == "*" ||
@@ -804,8 +1015,8 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
     if (wantIsa)
       cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
   }
-  cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &sub};
-  cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+  cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, wave32 ? &sub : nullptr};
+  cpi.stage.flags = wave32 ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0;
   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cpi.stage.module = module;
   cpi.stage.pName = "main";
