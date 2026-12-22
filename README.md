@@ -1,5 +1,7 @@
 # shifter-890m
 
+[Русская версия / Russian version](README.ru.md)
+
 > [!WARNING]
 > **This is a fork written mostly by AI agents ("vibe coding").** A human has not reviewed the changes in detail, and the fork maintainer does not fully understand how the engine works. Very little testing was done: mainly Inkling-2-Mini on one Radeon 890M laptop. Treat it as experimental. Bugs and broken behavior are possible. The upstream project [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) is the tested, authoritative version.
 
