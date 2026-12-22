@@ -1,6 +1,21 @@
-# shifter-780m
+# shifter-890m
+
+> [!WARNING]
+> **This is a fork written mostly by AI agents ("vibe coding").** A human has not reviewed the changes in detail, and the fork maintainer does not fully understand how the engine works. Very little testing was done: mainly Inkling-2-Mini on one Radeon 890M laptop. Treat it as experimental. Bugs and broken behavior are possible. The upstream project [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) is the tested, authoritative version.
+
+Fork of [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) with runtime support and safer defaults for **RDNA 3.5 APUs (Radeon 890M / `gfx1150`, Ryzen AI 9 HX 370)**, split KV for Inkling-2-Mini, a renamed cache directory and a small status monitor.
 
 A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — with automatic non-WMMA Wave32 fallback support for **RDNA2 APUs (Radeon 680M / `gfx1033`)** and adapted defaults for **RDNA 3.5 APUs (Radeon 890M / `gfx1150`, Ryzen AI 9 HX 370; see [`docs/rdna35-890m.md`](docs/rdna35-890m.md))** — zero ROCm, HIP, or CUDA dependencies to build or run.
+
+## What this fork changes
+
+- **Radeon 890M (RDNA 3.5) runtime support** — host-visible GTT weight arenas, `--layers-per-submit 1` default, safer driver feature checks, HIP arch selectable with `HIP_ARCH=gfx1150`. See [`docs/rdna35-890m.md`](docs/rdna35-890m.md).
+- **Inkling-2-Mini split KV** — the sliding-window layers use a 2048-position ring buffer (320 MiB), so long prompts (60K+ tokens) fit in a 24 GiB GTT budget. `--capacity` stays unchanged. Set `ENGINE_KV_RING=0` to get the old behavior.
+- **Cache directory renamed** to `~/.cache/shifter-890m/` (was `~/.cache/shifter-780m/`). Old KV cache and pin files from before this fork do not load; delete them if you switch from upstream.
+- **Status monitor** — a small web page that shows server status and proxies the OpenAI API (`tools/status_server.py` + `status.html`).
+- **`scripts/serve-inkling.sh`** defaults to `--capacity 65536 --layers-per-submit 1`.
+
+All benchmarks and numbers below come from upstream on a Radeon 780M unless noted otherwise. They were not re-measured on this fork.
 
 Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)** (text + vision + SSD n-gram engram + built-in speculative decoding), alongside **[Inkling-2-Mini](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)** and **[Qwen3.6-35B-A3B](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)**. Ready-to-run GGUF weights are on Hugging Face:
 
@@ -53,12 +68,14 @@ You need a Linux system with Mesa RADV (`libvulkan`), a C++20 compiler (`g++`), 
 - **Memory:** ~32 GiB+ system RAM / UMA aperture is recommended for Qwen4 or Qwen3.6 (`~22–23 GiB` resident, plus `21.76 GB` fast NVMe SSD space for Qwen4's engram table). Systems with 24 GiB RAM can run [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) (`~17 GiB`).
 
 ```sh
-git clone https://github.com/busterwood/shifter-780m.git
-cd shifter-780m
+git clone https://github.com/reality52/shifter-890m.git
+cd shifter-890m
 
 make -j$(nproc)                                   # builds build/engine + SPIR-V shaders
 uv sync
 ```
+
+*(Upstream: `git clone https://github.com/busterwood/shifter-780m.git`.)*
 
 ### 2. Download a model from Hugging Face
 
@@ -159,6 +176,36 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ---
 
+## Status monitor
+
+The fork includes a small status page. It shows uptime, model name, capacity, request count and last request stats. It also forwards `/health`, `/v1/models`, `/status` and `/v1/chat/completions` to the engine server, so you can chat from the page too.
+
+Start it in a second terminal, next to the running engine server:
+
+```sh
+python3 tools/status_server.py
+```
+
+Then open `http://127.0.0.1:8090/status.html`. From another machine on the local network use `http://<server-ip>:8090/status.html`.
+
+Defaults: page listens on `0.0.0.0:8090` (all network interfaces), engine is expected on `127.0.0.1:8000`. No extra packages are needed, only the Python standard library.
+
+Change ports and options:
+
+```sh
+python3 tools/status_server.py --port 8091          # status page port
+python3 tools/status_server.py --host 127.0.0.1    # local machine only, no LAN access
+python3 tools/status_server.py --api-port 8001     # engine runs on another port
+```
+
+If the engine runs on another port, start it with `--port`, for example `./scripts/serve-inkling.sh --port 8001`, and pass the same port to the monitor with `--api-port 8001`. The monitor page reads the engine address from `/status/config`, so no edit of `status.html` is needed.
+
+On Linux, if the page is not reachable from other machines, open the port in the firewall: `sudo ufw allow 8090/tcp` (use your chosen port).
+
+The monitor needs the `/status` endpoint in `shifter_serve/http_api.py`; this fork includes it.
+
+---
+
 ## Everyday Server Highlights
 
 - **Zero-config auto-detection:** `serve.py` picks the right architecture, tokenizer, chat template, tool-call parser, speculative drafter defaults (`--spec-k 3` for Qwen4/Qwen3.6, `--spec-k 7` for Inkling + DSpark), and companion `mmproj-F16.gguf` / engram files automatically.
@@ -181,6 +228,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Shared RDNA3 pure-Vulkan shader design, sparse paged KV, and optional HSA add-in.
   - **[`INT4.md`](INT4.md)** — Experimental native INT4 WMMA (`v_wmma_i32_16x16x16_iu4`) HIP/HSA path and quantization ablations.
   - **[`docs/rdna35-890m.md`](docs/rdna35-890m.md)** — RDNA 3.5 / Radeon 890M (`gfx1150`, HX 370) differences from 780M, port changes, and 32 GB tuning.
+  - **Status monitor** — `tools/status_server.py` + `status.html`; see [Status monitor](#status-monitor).
 
 ---
 
