@@ -78,6 +78,8 @@
   .chatbar textarea:focus { outline: none; border-color: var(--accent); }
   .btn:disabled { opacity: .45; cursor: default; }
   .btn.primary { background: linear-gradient(135deg, #6d5df0, #4a3ad0); border-color: transparent; }
+  .chat-live { font-variant-numeric: tabular-nums; min-height: 1em; }
+  .chat-live b { color: var(--text); font-weight: 600; }
   @media (max-width: 560px) { .big { font-size: 24px; } }
 </style>
 </head>
@@ -167,6 +169,7 @@
     <button class="btn primary" id="chat-send" type="button">Send</button>
     <button class="btn" id="chat-stop" type="button" disabled>Stop</button>
   </div>
+  <div class="note chat-live" id="chat-live"></div>
   <div class="note" id="chat-note"></div>
 </div>
 
@@ -233,6 +236,8 @@ async function sendChat() {
   input.value = "";
   chatMessages.push({ role: "user", content: text });
   addBubble("user", text);
+  $("chat-live").textContent = "waiting for engine…";
+  $("chat-note").textContent = "";
 
   const bubble = addBubble("bot", "");
   const think = document.createElement("div");
@@ -309,6 +314,7 @@ async function sendChat() {
     else error = e.message || String(e);
   } finally {
     chatAbort = null;
+    $("chat-live").textContent = "";
     $("chat-send").disabled = false;
     $("chat-stop").disabled = true;
     if (content || reasoning) {
@@ -337,6 +343,7 @@ $("chat-clear").addEventListener("click", () => {
   if (chatAbort) chatAbort.abort();
   chatMessages = [];
   $("chatlog").innerHTML = `<div class="empty" id="chat-empty">Type a message to talk to the model.</div>`;
+  $("chat-live").textContent = "";
   $("chat-note").textContent = "";
 });
 
@@ -411,6 +418,17 @@ async function tick() {
     } else {
       $("prefill").innerHTML = "0 <small>tok/s</small>";
       $("prefill-note").textContent = liv.phase === "decode" ? "done: decoding" : "idle";
+    }
+    if (chatAbort) {
+      const liveEl = $("chat-live");
+      if (liv.phase === "prefill") {
+        const eta = liv.eta_s != null ? ` · ETA ${liv.eta_s.toFixed(0)} s` : "";
+        liveEl.innerHTML = `prefill <b>${fmtNum(liv.done)}</b> / ${fmtNum(liv.total)} tokens (${liv.percent}%) · <b>${(liv.tok_s || 0).toFixed(0)}</b> tok/s${eta}`;
+      } else if (liv.phase === "decode") {
+        liveEl.innerHTML = `<b>${(liv.tok_s || 0).toFixed(1)}</b> tok/s · <b>${fmtNum(liv.tokens)}</b> tokens · ${(liv.elapsed_s || 0).toFixed(1)} s`;
+      } else {
+        liveEl.textContent = "waiting for engine…";
+      }
     }
     const s = d.last_stats;
     if (s) {
