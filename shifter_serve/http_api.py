@@ -53,7 +53,12 @@ class Handler(BaseHTTPRequestHandler):
     _last_stats = None
 
     def log_message(self, fmt, *a):
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
+        msg = fmt % a
+        # Status polling every couple of seconds would drown the useful log.
+        path = msg.split('"')[1].split()[1] if '"' in msg and len(msg.split('"')) > 1 else ""
+        if path.split("?")[0] in ("/status", "/status/config", "/health"):
+            return
+        sys.stderr.write("%s %s\n" % (self.address_string(), msg))
 
     def send_json(self, code, obj):
         data = json.dumps(obj).encode()

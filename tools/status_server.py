@@ -15,10 +15,11 @@ import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUS_PAGE = ROOT / "status.html"
+DEFAULT_LOG = ROOT / "serve.log"
 PROXY_GET = ("/health", "/v1/models", "/status")
 PROXY_POST = ("/v1/chat/completions",)
 
@@ -27,6 +28,20 @@ def display_url(host, port):
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"http://{host}:{port}"
+
+
+def tail_lines(path, count, block=65536):
+    """Return the last `count` lines of a text file (decoded as UTF-8)."""
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        data = b""
+        pos = size
+        while pos > 0 and data.count(b"\n") <= count:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+    return data.decode("utf-8", "replace").splitlines()[-count:]
 
 
 class StatusServer(ThreadingHTTPServer):
@@ -43,6 +58,7 @@ class Handler(BaseHTTPRequestHandler):
     api_port = 8000
     poll_ms = 2000
     engine_url = "http://127.0.0.1:8000"
+    log_file = None
 
     # Polling every couple of seconds would flood the terminal. Keep it quiet.
     def log_message(self, fmt, *args):
@@ -89,12 +105,30 @@ class Handler(BaseHTTPRequestHandler):
             "poll_ms": self.poll_ms,
         })
 
+    def _serve_log(self, query):
+        try:
+            count = int((parse_qs(query).get("lines") or ["200"])[0])
+        except ValueError:
+            count = 200
+        count = max(10, min(2000, count))
+        path = self.log_file or DEFAULT_LOG
+        try:
+            lines = tail_lines(path, count)
+            mtime = path.stat().st_mtime
+        except OSError as exc:
+            self._send_json(200, {"path": str(path), "lines": [],
+                                  "error": exc.strerror or str(exc)})
+            return
+        self._send_json(200, {"path": path.name, "lines": lines, "mtime": mtime})
+
     def do_GET(self):
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path in ("/", "/status.html"):
             self._serve_page()
         elif path == "/status/config":
             self._serve_config()
+        elif path == "/log":
+            self._serve_log(urlsplit(self.path).query)
         elif path == "/favicon.ico":
             self.send_response(204)
             self.send_header("Content-Length", "0")
@@ -229,6 +263,8 @@ def main():
                     help="shifter serve.py port (default: 8000)")
     ap.add_argument("--poll-ms", type=int, default=2000,
                     help="Status poll interval in milliseconds (default: 2000)")
+    ap.add_argument("--log-file", default=str(DEFAULT_LOG),
+                    help=f"Server log shown on the page (default: {DEFAULT_LOG})")
     args = ap.parse_args()
 
     if not STATUS_PAGE.is_file():
@@ -238,6 +274,7 @@ def main():
     Handler.api_port = args.api_port
     Handler.poll_ms = poll_ms
     Handler.engine_url = display_url(args.api_host, args.api_port)
+    Handler.log_file = Path(args.log_file).expanduser()
 
     try:
         srv = StatusServer((args.host, args.port), Handler)

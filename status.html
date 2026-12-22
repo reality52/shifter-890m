@@ -58,6 +58,15 @@
   .empty { color: var(--muted); font-size: 13px; padding: 18px 4px; text-align: center; }
   .foot { margin-top: 22px; color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .err { color: var(--bad); }
+  .hdr-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .btn { cursor: pointer; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 13px; font-weight: 600; font-family: inherit; }
+  .btn:hover { border-color: var(--accent); }
+  .logpanel { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 100vw); background: #0b0d1a; border-left: 1px solid var(--border); box-shadow: -12px 0 40px rgba(0,0,0,.45); display: flex; flex-direction: column; z-index: 10; transform: translateX(0); transition: transform .18s ease; }
+  .logpanel.hidden { transform: translateX(105%); pointer-events: none; }
+  .loghead { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 700; }
+  .loghead button { cursor: pointer; background: none; border: 0; color: var(--muted); font-size: 20px; line-height: 1; padding: 2px 6px; }
+  .loghead button:hover { color: var(--text); }
+  .logtext { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; line-height: 1.5; color: #cfd3ee; white-space: pre-wrap; word-break: break-word; }
   @media (max-width: 560px) { .big { font-size: 24px; } }
 </style>
 </head>
@@ -72,8 +81,16 @@
       <div class="sub" id="engine-url">engine: —</div>
     </div>
   </div>
-  <div class="badge"><span class="dot" id="dot"></span><span id="health-text">connecting…</span></div>
+  <div class="hdr-right">
+    <button class="btn" id="log-toggle" type="button">Engine log</button>
+    <div class="badge"><span class="dot" id="dot"></span><span id="health-text">connecting…</span></div>
+  </div>
 </header>
+
+<aside class="logpanel hidden" id="logpanel" aria-label="Engine log">
+  <div class="loghead"><span id="log-title">serve.log · last 200 lines</span><button id="log-close" type="button" aria-label="Close log">×</button></div>
+  <pre class="logtext" id="logtext">Loading…</pre>
+</aside>
 
 <div class="grid">
   <div class="card">
@@ -137,6 +154,37 @@
 const $ = id => document.getElementById(id);
 let history = [];
 let pollMs = 2000;
+let logOpen = false;
+let logBusy = false;
+
+function setLogOpen(open) {
+  logOpen = open;
+  $("logpanel").classList.toggle("hidden", !open);
+  $("log-toggle").textContent = open ? "Hide log" : "Engine log";
+  if (open) refreshLog();
+}
+
+async function refreshLog() {
+  if (!logOpen || logBusy) return;
+  logBusy = true;
+  try {
+    const d = await fetch("/log?lines=200", { cache: "no-store" }).then(r => r.json());
+    const pre = $("logtext");
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    if (d.error) {
+      pre.textContent = "Log not available: " + d.error;
+      $("log-title").textContent = "log";
+    } else {
+      pre.textContent = d.lines.length ? d.lines.join("\n") : "(log is empty)";
+      $("log-title").textContent = `${d.path || "log"} · last ${d.lines.length} lines`;
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+  } catch (e) {
+    $("logtext").textContent = "Log fetch failed: " + e.message;
+  } finally { logBusy = false; }
+}
+$("log-toggle").addEventListener("click", () => setLogOpen(!logOpen));
+$("log-close").addEventListener("click", () => setLogOpen(false));
 
 function fmtUptime(s) {
   s = Math.max(0, Math.floor(s));
@@ -236,6 +284,7 @@ async function tick() {
     }
     $("foot-status").textContent = "last poll: " + new Date().toLocaleTimeString();
     drawSpark();
+    if (logOpen) refreshLog();
   } catch (e) {
     $("dot").className = "dot";
     $("health-text").textContent = "engine unreachable";
