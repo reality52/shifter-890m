@@ -42,6 +42,12 @@
   .card .label svg { width: 16px; height: 16px; opacity: .9; }
   .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
   .big small { font-size: 14px; color: var(--muted); font-weight: 500; margin-left: 4px; }
+  .note { margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+  .note b { color: var(--text); font-weight: 600; }
+  .chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .chart-head .lbl { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 1.4px; font-weight: 700; margin-bottom: 10px; }
+  .chart-head .lbl svg { width: 16px; height: 16px; opacity: .9; }
+  .gmax { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
   .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
   .full { grid-column: 1 / -1; }
   .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px 18px; }
@@ -90,12 +96,14 @@
 
 <div class="grid">
   <div class="card">
-    <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>Decode speed</div>
+    <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>Decode speed (now)</div>
     <div class="big" id="toks">—</div>
+    <div class="note" id="toks-note">—</div>
   </div>
   <div class="card">
-    <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16M4 6h16M4 18h10"/></svg>Prefill</div>
+    <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16M4 6h16M4 18h10"/></svg>Prefill (now)</div>
     <div class="big" id="prefill">—</div>
+    <div class="note" id="prefill-note">—</div>
   </div>
   <div class="card">
     <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M3 12h18"/></svg>Tokens (prompt / out)</div>
@@ -108,12 +116,15 @@
 </div>
 
 <div class="card full">
-  <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l5-6 4 3 6-8 3 4"/></svg>Decode tok/s history</div>
+  <div class="chart-head">
+    <div class="lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l5-6 4 3 6-8 3 4"/></svg>Decode tok/s (live, 2s samples)</div>
+    <span class="gmax">max <b id="max-toks">—</b> tok/s</span>
+  </div>
   <svg class="spark" id="spark" viewBox="0 0 600 64" preserveAspectRatio="none"></svg>
 </div>
 
 <div class="card full" style="margin-top:14px">
-  <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h5"/></svg>Last request detail</div>
+  <div class="label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h5"/></svg>Last request detail (average for the whole request)</div>
   <div class="kv" id="detail"><div class="empty">No requests yet — send a chat completion to see stats.</div></div>
 </div>
 
@@ -178,15 +189,33 @@ async function tick() {
     $("model").textContent = d.model || "—";
     $("capacity").innerHTML = fmtNum(d.capacity) + " <small>tokens</small>";
     $("requests").textContent = fmtNum(d.total_requests);
+    const liv = d.live || { phase: "idle" };
+    const liveToks = liv.phase === "decode" ? (liv.tok_s || 0) : 0;
+    $("max-toks").textContent = d.max_tok_s != null ? Number(d.max_tok_s).toFixed(1) : "—";
+    history.push(liveToks);
+    history = history.slice(-60);
+    if (liv.phase === "decode") {
+      $("toks").innerHTML = (liv.tok_s || 0).toFixed(1) + " <small>tok/s</small>";
+      $("toks-note").textContent = `generating: ${fmtNum(liv.tokens)} tokens in ${(liv.elapsed_s || 0).toFixed(1)} s (2 s window)`;
+    } else {
+      $("toks").innerHTML = "0 <small>tok/s</small>";
+      $("toks-note").textContent = liv.phase === "prefill" ? "waiting: prefill in progress" : "idle — no active generation";
+    }
+    if (liv.phase === "prefill") {
+      $("prefill").innerHTML = (liv.tok_s || 0).toFixed(1) + " <small>tok/s</small>";
+      const eta = liv.eta_s != null ? `, ETA ${liv.eta_s.toFixed(0)} s` : "";
+      $("prefill-note").textContent = `${fmtNum(liv.done)} / ${fmtNum(liv.total)} tokens (${liv.percent}%)${eta}`;
+    } else {
+      $("prefill").innerHTML = "0 <small>tok/s</small>";
+      $("prefill-note").textContent = liv.phase === "decode" ? "done: decoding" : "idle";
+    }
     const s = d.last_stats;
     if (s) {
-      $("toks").innerHTML = (s.tok_s || 0).toFixed(1) + " <small>tok/s</small>";
-      const prefillRate = s.prefilled && s.prefill_s ? (s.prefilled / s.prefill_s) : 0;
-      $("prefill").innerHTML = prefillRate ? prefillRate.toFixed(0) + " <small>tok/s</small>" : "—";
       $("tokens").innerHTML = fmtNum(s.prompt_tokens) + " <small>in</small> / " + fmtNum(s.completion_tokens) + " <small>out</small>";
       $("last-at").textContent = fmtAgo(s.at);
-      if (!history.length || history[history.length - 1] !== s.tok_s) history.push(s.tok_s || 0);
-      history = history.slice(-60);
+      const prefillRate = s.prefilled && s.prefill_s ? (s.prefilled / s.prefill_s) : 0;
+      $("toks-note").textContent += ` · last request avg ${(s.tok_s || 0).toFixed(1)} tok/s · max ${Number(d.max_tok_s || 0).toFixed(1)} tok/s`;
+      $("prefill-note").textContent += (prefillRate ? ` · last request avg ${prefillRate.toFixed(0)} tok/s` : "") + ` · max ${Number(d.max_prefill_tok_s || 0).toFixed(0)} tok/s`;
       $("detail").innerHTML = [
         ["Prefilled", fmtNum(s.prefilled) + " tokens"],
         ["Cached", fmtNum(s.cached_tokens) + " tokens"],
@@ -202,7 +231,7 @@ async function tick() {
         $("detail").innerHTML += `<div><span class="k">Compaction</span><span class="v">${fmtNum(c.compacted_turns)}/${fmtNum(c.completed_turns)} turns, ${fmtNum(c.masked_tool_outputs)} masked</span></div>`;
       }
     } else {
-      $("toks").textContent = "—"; $("prefill").textContent = "—"; $("tokens").textContent = "—"; $("last-at").textContent = "—";
+      $("tokens").textContent = "—"; $("last-at").textContent = "—";
       $("detail").innerHTML = `<div class="empty">No requests yet — send a chat completion to see stats.</div>`;
     }
     $("foot-status").textContent = "last poll: " + new Date().toLocaleTimeString();

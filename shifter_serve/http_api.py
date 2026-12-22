@@ -98,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"status": "ok"})
         elif self.path.rstrip("/") == "/status":
             m = self.model
+            live = m.engine.live_status() if m else {"live": {"phase": "idle"},
+                                                   "max_tok_s": 0.0, "max_prefill_tok_s": 0.0}
             self.send_json(200, {
                 "status": "ok",
                 "uptime_s": round(time.time() - Handler._started_at, 1),
@@ -105,6 +107,9 @@ class Handler(BaseHTTPRequestHandler):
                 "capacity": m.engine.capacity if m else None,
                 "total_requests": Handler._total_requests,
                 "last_stats": Handler._last_stats,
+                "live": live["live"],
+                "max_tok_s": live["max_tok_s"],
+                "max_prefill_tok_s": live["max_prefill_tok_s"],
             })
         else:
             self.send_json(404, {"error": {"message": "not found"}})

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
@@ -156,6 +157,15 @@ class Engine:
         self.last_cached_tokens = 0
         self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
         self._progress_ctx = None
+        # Live counters for the status page: current phase and short-window rates.
+        self.live = {"phase": "idle"}
+        self._live_lock = threading.Lock()
+        self.max_tok_s = 0.0
+        self.max_prefill_tok_s = 0.0
+        self._prefill_samples = deque(maxlen=256)
+        self._decode_samples = deque(maxlen=512)
+        self._decode_tokens = 0
+        self._decode_t0 = 0.0
         self.lock = threading.Lock()
         self.live_owner = "active"  # "active" | "candidate"
         self.fg_saved_tokens = None
@@ -349,9 +359,60 @@ class Engine:
         self.prompt_snapshot = None  # the end-of-prompt rewind point died with the state
         self.live_owner = "active"
 
+    @staticmethod
+    def _window_rate(samples, t_start, tokens, now, window=2.0):
+        """Tokens per second over the last `window` seconds of samples."""
+        while len(samples) >= 2 and now - samples[0][0] > window:
+            samples.popleft()
+        if len(samples) >= 2:
+            ta, ca = samples[0]
+            tb, cb = samples[-1]
+            if tb - ta >= 0.25:
+                return (cb - ca) / (tb - ta)
+        span = now - t_start
+        return tokens / span if span > 1e-6 else 0.0
+
+    def live_status(self):
+        with self._live_lock:
+            return {"live": dict(self.live),
+                    "max_tok_s": round(self.max_tok_s, 1),
+                    "max_prefill_tok_s": round(self.max_prefill_tok_s, 1)}
+
+    def _live_decode_begin(self):
+        now = time.monotonic()
+        with self._live_lock:
+            self._decode_tokens = 0
+            self._decode_t0 = now
+            self._decode_samples = deque([(now, 0)])
+            self.live = {"phase": "decode", "tokens": 0, "tok_s": 0.0, "elapsed_s": 0.0}
+
+    def _live_decode_tokens(self, n=1):
+        if n <= 0:
+            return
+        now = time.monotonic()
+        with self._live_lock:
+            self._decode_tokens += n
+            self._decode_samples.append((now, self._decode_tokens))
+            rate = self._window_rate(self._decode_samples, self._decode_t0, self._decode_tokens, now)
+            if rate > self.max_tok_s:
+                self.max_tok_s = rate
+            self.live = {"phase": "decode", "tokens": self._decode_tokens,
+                         "tok_s": round(rate, 1),
+                         "elapsed_s": round(now - self._decode_t0, 2)}
+
+    def _live_idle(self):
+        with self._live_lock:
+            self.live = {"phase": "idle"}
+
     def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
         """Initialize per-prefill progress state across one or more `feed` calls."""
         now = time.monotonic()
+        with self._live_lock:
+            self._prefill_samples = deque([(now, 0)])
+            self.live = {"phase": "prefill", "done": 0,
+                         "total": max(0, prompt_tokens - cached_tokens),
+                         "percent": 0.0 if prompt_tokens > cached_tokens else 100.0,
+                         "tok_s": 0.0, "elapsed_s": 0.0, "eta_s": None}
         self._progress_ctx = {
             "base": 0,
             "total": max(0, prompt_tokens - cached_tokens),
@@ -381,6 +442,17 @@ class Engine:
         tok_s = (done / elapsed) if elapsed > 0.0 else 0.0
         eta = ((total - done) / tok_s) if (tok_s > 0.0 and total > done) else 0.0
         now = time.monotonic()
+        with self._live_lock:
+            self._prefill_samples.append((now, done))
+            p_rate = self._window_rate(self._prefill_samples, ctx["t0"] if ctx else now,
+                                       done, now)
+            if p_rate > self.max_prefill_tok_s:
+                self.max_prefill_tok_s = p_rate
+            self.live = {"phase": "prefill", "done": done, "total": total,
+                         "percent": round(pct, 1), "tok_s": round(p_rate, 1),
+                         "elapsed_s": round(elapsed, 2),
+                         "eta_s": round((total - done) / p_rate, 1)
+                         if (p_rate > 0.0 and total > done) else None}
         if ctx is None or force_stderr or (now - ctx["last_stderr"]) >= 0.95:
             sys.stderr.write(
                 f"prefill: {done}/{total} tokens ({pct:.0f}%, {tok_s:.0f} tok/s, {elapsed:.1f}s, ETA {eta:.1f}s)\n"
@@ -416,6 +488,9 @@ class Engine:
             elapsed = max(1e-3, time.monotonic() - ctx["t0"])
             self._emit_progress_info(ctx["total"], ctx["total"], elapsed, force_stderr=True)
         self._progress_ctx = None
+        with self._live_lock:
+            if self.live.get("phase") == "prefill":
+                self.live = {"phase": "idle"}
 
     def _on_progress(self, msg):
         ctx = self._progress_ctx
@@ -941,6 +1016,7 @@ class Engine:
             finally:
                 self._finish_progress(completed=completed)
             self.call(op="begin", stop=list(self.eos), **sampling)
+            self._live_decode_begin()
             if self.spec_k > 0 and allow_spec:
                 emitted = rounds = accepted = drafted = 0
                 while emitted < max_tokens:
@@ -952,16 +1028,19 @@ class Engine:
                     self.last_spec = (rounds, accepted, drafted)
                     for tok, c in zip(toks, cons):
                         emitted += 1
+                        self._live_decode_tokens()
                         yield tok
                         if not c:
                             return
             else:
                 for _ in range(max_tokens):
                     msg = self.call(op="next")
+                    self._live_decode_tokens()
                     yield msg["tok"]
                     if not msg["consumed"]:
                         break
         finally:
+            self._live_idle()
             # A worker restart retired the saved slot and the live bookkeeping.
             if self.generation == gen:
                 if saved_live:
@@ -988,6 +1067,7 @@ class Engine:
         uncapped speculative rounds for the rest of the reply."""
         self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(self.eos), **sampling)
+        self._live_decode_begin()
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
 
@@ -1004,40 +1084,47 @@ class Engine:
             self.last_spec = (rounds, accepted, drafted)
             return list(zip(toks, cons))
 
-        if reasoning_budget is not None:
-            while emitted < max_tokens:
-                force = reasoning_budget()
-                left = budget_left() if budget_left is not None else 0
-                if use_spec and force is None and left >= 2:
-                    for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
+        try:
+            if reasoning_budget is not None:
+                while emitted < max_tokens:
+                    force = reasoning_budget()
+                    left = budget_left() if budget_left is not None else 0
+                    if use_spec and force is None and left >= 2:
+                        for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
+                            emitted += 1
+                            self._live_decode_tokens()
+                            yield tok, c
+                            if not c:
+                                return
+                    else:
+                        msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
+                        if msg["consumed"]:
+                            self.tokens.append(msg["tok"])
                         emitted += 1
-                        yield tok, c
+                        self._live_decode_tokens()
+                        yield msg["tok"], msg["consumed"]
+                        if not msg["consumed"]:
+                            return
+                    if budget_active is not None and not budget_active():
+                        break
+            if use_spec:
+                while emitted < max_tokens:
+                    for tok, c in spec_round(max_tokens - emitted):
+                        emitted += 1
+                        self._live_decode_tokens()
+                        yield (tok, c) if reasoning_budget is not None else tok
                         if not c:
                             return
-                else:
-                    msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
+            else:
+                while emitted < max_tokens:
+                    msg = self.call(op="next")
                     if msg["consumed"]:
                         self.tokens.append(msg["tok"])
                     emitted += 1
-                    yield msg["tok"], msg["consumed"]
+                    self._live_decode_tokens()
+                    item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
+                    yield item
                     if not msg["consumed"]:
                         return
-                if budget_active is not None and not budget_active():
-                    break
-        if use_spec:
-            while emitted < max_tokens:
-                for tok, c in spec_round(max_tokens - emitted):
-                    emitted += 1
-                    yield (tok, c) if reasoning_budget is not None else tok
-                    if not c:
-                        return
-        else:
-            while emitted < max_tokens:
-                msg = self.call(op="next")
-                if msg["consumed"]:
-                    self.tokens.append(msg["tok"])
-                emitted += 1
-                item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
-                yield item
-                if not msg["consumed"]:
-                    return
+        finally:
+            self._live_idle()
