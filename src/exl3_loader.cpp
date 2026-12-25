@@ -215,6 +215,96 @@ std::vector<float> decode_exl3_matrix(const StStore &st, const std::string &pref
   return Wnk;
 }
 
+// Decode an EXL3 mul1 trellis matrix into per-output-row INT8 (channel scales) on CPU.
+// Used for bitrates without native GPU kernels (e.g. a 6 bpw lm_head).
+void decode_exl3_matrix_i8(const StStore &st, const std::string &prefix,
+                           uint32_t N, uint32_t K, std::vector<uint8_t> &codes,
+                           std::vector<uint8_t> &scalesBf16) {
+  const auto &tr = st.at(prefix + ".trellis");
+  if (tr.shape.size() != 3) throw Error("EXL3 trellis rank != 3: " + prefix);
+  const uint32_t KT = uint32_t(tr.shape[0]);
+  const uint32_t NT = uint32_t(tr.shape[1]);
+  const uint32_t W16 = uint32_t(tr.shape[2]);
+  if (W16 % 16 != 0) throw Error("EXL3 non-integer bitrate unsupported: " + prefix);
+  const uint32_t bits = W16 / 16u;
+  const uint32_t words = bits * 8u;
+  if (uint32_t(KT * 16u) != K || uint32_t(NT * 16u) != N || N % 128u != 0 || K % 128u != 0)
+    throw Error("EXL3 unexpected matrix shape for " + prefix);
+  auto suh = st.read_f32(prefix + ".suh");
+  auto svh = st.read_f32(prefix + ".svh");
+  const auto &lut = mul1_lut();
+  const uint32_t *u32 = reinterpret_cast<const uint32_t *>(tr.data);
+
+  uint32_t i0Tab[256], i1Tab[256], s0Tab[256], kTab[256], nTab[256];
+  for (uint32_t t = 0; t < 256u; ++t) {
+    uint32_t b0 = (t + 257u) * bits - 16u;
+    uint32_t b1 = b0 + 16u;
+    i0Tab[t] = (b0 >> 5) % words;
+    i1Tab[t] = ((b1 - 1u) >> 5) % words;
+    s0Tab[t] = (0u - b1) & 31u;
+    uint32_t lane = t >> 3, j = t & 7;
+    uint32_t m = lane & 3, col0 = lane >> 2;
+    nTab[t] = col0 + ((j >> 2) * 8u);
+    kTab[t] = (m * 2u) + (j & 1u) + (((j >> 1) & 1u) * 8u);
+  }
+
+  codes.assign(size_t(N) * K, 0);
+  scalesBf16.assign(size_t(N) * 2u, 0);
+  auto *sc16 = reinterpret_cast<uint16_t *>(scalesBf16.data());
+  std::atomic<uint32_t> nextBlk{0};
+  const uint32_t nBlk = N / 128u;
+  unsigned nTh = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> threads;
+  for (unsigned ti = 0; ti < nTh; ++ti) {
+    threads.emplace_back([&]() {
+      std::vector<float> blkKN(size_t(K) * 128u);
+      std::vector<float> rowBuf(K);
+      while (true) {
+        uint32_t blk = nextBlk.fetch_add(1);
+        if (blk >= nBlk) break;
+        uint32_t nt0 = blk * 8u;
+        for (uint32_t kt = 0; kt < KT; ++kt) {
+          for (uint32_t ni = 0; ni < 8u; ++ni) {
+            const uint32_t *ptr = u32 + (size_t(kt) * NT + nt0 + ni) * words;
+            for (uint32_t t = 0; t < 256u; ++t) {
+              uint64_t merged = (uint64_t(ptr[i0Tab[t]]) << 32) | uint64_t(ptr[i1Tab[t]]);
+              uint32_t s = uint32_t((merged >> s0Tab[t]) & 0xFFFFu);
+              blkKN[size_t(kt * 16u + kTab[t]) * 128u + (ni * 16u + nTab[t])] = lut[s];
+            }
+          }
+        }
+        const float *svBlk = &svh[size_t(blk) * 128u];
+        for (uint32_t k = 0; k < K; ++k) {
+          float *r = &blkKN[size_t(k) * 128u];
+          fwht_inplace(r, 128u);
+          for (uint32_t c = 0; c < 128u; ++c) r[c] *= svBlk[c];
+        }
+        for (uint32_t c = 0; c < 128u; ++c) {
+          for (uint32_t k = 0; k < K; ++k) rowBuf[k] = blkKN[size_t(k) * 128u + c];
+          for (uint32_t k0 = 0; k0 < K; k0 += 128u) fwht_inplace(&rowBuf[k0], 128u);
+          float amax = 0.0f;
+          for (uint32_t k = 0; k < K; ++k) {
+            rowBuf[k] *= suh[k];
+            amax = std::max(amax, std::fabs(rowBuf[k]));
+          }
+          float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+          uint16_t sb = f32_to_bf16(sc);
+          uint32_t row = blk * 128u + c;
+          sc16[row] = sb;
+          float sf = bf16_to_f32(sb);
+          float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+          int8_t *d = reinterpret_cast<int8_t *>(&codes[size_t(row) * K]);
+          for (uint32_t k = 0; k < K; ++k) {
+            int q = int(std::lrintf(rowBuf[k] * inv));
+            d[k] = int8_t(std::clamp(q, -127, 127));
+          }
+        }
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+}
+
 // Quantize row-major FP32 [N, K] -> per-output-channel INT8 + BF16 scales (exact shifter int8-channel-v1)
 void quantize_i8_channel(const float *W, uint32_t N, uint32_t K,
                          std::vector<uint8_t> &codes, std::vector<uint8_t> &scalesBf16) {
@@ -368,6 +458,12 @@ void perm32_cols(float *mat, uint32_t N, uint32_t headDim) {
 } // namespace
 
 bool Checkpoint::embed_exl3(uint32_t token, float *dst) const {
+  if (exl3EmbedBf16_) {
+    if (token >= config_.vocab) throw Error("token id out of range");
+    const uint16_t *row = exl3EmbedBf16_ + uint64_t(token) * exl3EmbedBf16Dim_;
+    for (uint32_t k = 0; k < exl3EmbedBf16Dim_; ++k) dst[k] = bf16_to_f32(row[k]);
+    return true;
+  }
   if (!exl3EmbedTrellis_) return false;
   if (token >= config_.vocab) throw Error("token id out of range");
   const auto &lut = mul1_lut();
@@ -425,18 +521,28 @@ void Checkpoint::release_owned(const std::vector<std::string> &names, const void
 
 void Checkpoint::release_exl3_page_cache() const {
   if (!isExl3_) return;
-  const uint8_t *embBeg = reinterpret_cast<const uint8_t *>(exl3EmbedTrellis_);
-  const size_t embLen = embBeg ? size_t(config_.vocab) * exl3EmbedRowWords_ * sizeof(uint16_t) : 0;
+  std::vector<std::pair<const uint8_t *, const uint8_t *>> keeps;
+  if (exl3EmbedTrellis_) {
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(exl3EmbedTrellis_);
+    keeps.push_back({b, b + size_t(config_.vocab) * exl3EmbedRowWords_ * sizeof(uint16_t)});
+  }
+  if (exl3EmbedBf16_) {
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(exl3EmbedBf16_);
+    keeps.push_back({b, b + size_t(config_.vocab) * exl3EmbedBf16Dim_ * sizeof(uint16_t)});
+  }
+  std::sort(keeps.begin(), keeps.end());
   for (const auto &sh : shards_) {
     if (sh.fd < 0 || !sh.base || sh.size == 0) continue;
-    if (embBeg && embBeg >= sh.base && embBeg < sh.base + sh.size) {
-      size_t pre = size_t(embBeg - sh.base);
-      size_t postOff = pre + embLen;
-      if (pre > 0) posix_fadvise(sh.fd, 0, off_t(pre), POSIX_FADV_DONTNEED);
-      if (postOff < sh.size) posix_fadvise(sh.fd, off_t(postOff), off_t(sh.size - postOff), POSIX_FADV_DONTNEED);
-    } else {
-      posix_fadvise(sh.fd, 0, off_t(sh.size), POSIX_FADV_DONTNEED);
+    const uint8_t *shEnd = sh.base + sh.size;
+    size_t cur = 0;
+    for (const auto &kp : keeps) {
+      if (kp.second <= sh.base || kp.first >= shEnd) continue;
+      size_t pre = size_t(std::max(kp.first, sh.base) - sh.base);
+      size_t post = size_t(std::min(kp.second, shEnd) - sh.base);
+      if (pre > cur) posix_fadvise(sh.fd, off_t(cur), off_t(pre - cur), POSIX_FADV_DONTNEED);
+      cur = std::max(cur, post);
     }
+    if (cur < sh.size) posix_fadvise(sh.fd, off_t(cur), off_t(sh.size - cur), POSIX_FADV_DONTNEED);
   }
 }
 
@@ -778,40 +884,71 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     return v;
   };
 
-  // 1. Token embeddings (mmap'd EXL3 ngram_codec, decoded on-the-fly per token)
+  // 1. Token embeddings (mmap'd EXL3 ngram_codec decoded on-the-fly per token,
+  //    or plain BF16 rows when the checkpoint leaves embed_tokens unquantized)
   {
-    const auto &et = st.at("model.language_model.embed_tokens.trellis");
-    const auto &es = st.at("model.language_model.embed_tokens.signs");
-    exl3EmbedTrellis_ = reinterpret_cast<const uint16_t *>(et.data);
-    exl3EmbedRowWords_ = uint32_t(et.shape[1]);
-    exl3EmbedGroups_ = uint32_t(es.shape[0]);
-    exl3EmbedK_ = (exl3EmbedRowWords_ / exl3EmbedGroups_ - 1u) / 16u;
-    exl3EmbedSigns_ = st.read_f32("model.language_model.embed_tokens.signs");
     Weight w;
     w.name = "text.token_embedding";
     w.codec = Codec::EXL3;
     w.n = k.vocab;
     w.k = k.hidden;
+    if (st.has("model.language_model.embed_tokens.trellis") &&
+        st.has("model.language_model.embed_tokens.signs")) {
+      const auto &et = st.at("model.language_model.embed_tokens.trellis");
+      const auto &es = st.at("model.language_model.embed_tokens.signs");
+      exl3EmbedTrellis_ = reinterpret_cast<const uint16_t *>(et.data);
+      exl3EmbedRowWords_ = uint32_t(et.shape[1]);
+      exl3EmbedGroups_ = uint32_t(es.shape[0]);
+      exl3EmbedK_ = (exl3EmbedRowWords_ / exl3EmbedGroups_ - 1u) / 16u;
+      exl3EmbedSigns_ = st.read_f32("model.language_model.embed_tokens.signs");
+    } else {
+      const auto &ew = st.at("model.language_model.embed_tokens.weight");
+      if (ew.dtype != "BF16")
+        throw Error("EXL3 unsupported embed_tokens.weight dtype " + ew.dtype + " (expected BF16)");
+      if (ew.shape.size() != 2 || ew.shape[0] != k.vocab || ew.shape[1] != k.hidden ||
+          ew.size != uint64_t(k.vocab) * k.hidden * 2u)
+        throw Error("EXL3 unexpected embed_tokens.weight shape/size");
+      exl3EmbedBf16_ = reinterpret_cast<const uint16_t *>(ew.data);
+      exl3EmbedBf16Dim_ = uint32_t(ew.shape[1]);
+      std::fprintf(stderr, "exl3: embeddings are BF16 [%u, %u], decoding per token on CPU\n",
+                   k.vocab, k.hidden);
+    }
     weights_["text.token_embedding"] = std::move(w);
   }
 
-  // 2. Output head (native EXL3 trellis, zero-copy mmap!)
+  // 2. Output head (native EXL3 trellis for 3/4/5 bpw; other bitrates decode to INT8)
   {
     const auto &tr = st.at("lm_head.trellis");
     const auto &su = st.at("lm_head.suh");
     const auto &sv = st.at("lm_head.svh");
-    direct_["text.output_head.trellis"] = {tr.data, tr.size};
-    direct_["text.output_head.suh"] = {su.data, su.size};
-    direct_["text.output_head.svh"] = {sv.data, sv.size};
+    const uint32_t headBits = uint32_t(tr.shape[2] / 16u);
     Weight w;
     w.name = "text.output_head";
-    w.codec = Codec::EXL3;
     w.n = k.vocab;
     w.k = k.hidden;
-    w.exl3Bits = uint32_t(tr.shape[2] / 16u);
-    w.core = "text.output_head.trellis";
-    w.suh = "text.output_head.suh";
-    w.svh = "text.output_head.svh";
+    w.exl3Bits = headBits;
+    if (headBits == 3u || headBits == 4u || headBits == 5u) {
+      direct_["text.output_head.trellis"] = {tr.data, tr.size};
+      direct_["text.output_head.suh"] = {su.data, su.size};
+      direct_["text.output_head.svh"] = {sv.data, sv.size};
+      w.codec = Codec::EXL3;
+      w.exl3Bits = headBits;
+      w.core = "text.output_head.trellis";
+      w.suh = "text.output_head.suh";
+      w.svh = "text.output_head.svh";
+    } else {
+      std::fprintf(stderr, "exl3: lm_head is %ubpw, decoding to INT8 on CPU\n", headBits);
+      auto tDec = std::chrono::steady_clock::now();
+      std::vector<uint8_t> codes, scales;
+      decode_exl3_matrix_i8(st, "lm_head", k.vocab, k.hidden, codes, scales);
+      store_owned("text.output_head.weight", std::move(codes));
+      store_owned("text.output_head.scale_out", std::move(scales));
+      w.codec = Codec::I8;
+      w.core = "text.output_head.weight";
+      w.outputScale = "text.output_head.scale_out";
+      std::fprintf(stderr, "exl3: lm_head INT8 decode done in %.2f s\n",
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - tDec).count());
+    }
     weights_["text.output_head"] = std::move(w);
   }
 

@@ -135,6 +135,10 @@ private:
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
+  // BF16 token embedding table (mmap'd), used when the checkpoint stores
+  // model.language_model.embed_tokens.weight unquantized.
+  const uint16_t *exl3EmbedBf16_ = nullptr;
+  uint32_t exl3EmbedBf16Dim_ = 0;
 
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;
